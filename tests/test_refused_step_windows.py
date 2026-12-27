@@ -10,7 +10,8 @@ import json
 
 import pytest
 
-from freefall.server.dispatch import MAX_RECOVERIES, recoverable
+from freefall.brain.prompt import BACKGROUND_HINT, WINDOWS_BACKGROUND_HINT
+from freefall.server.dispatch import MAX_RECOVERIES, SessionBrain, recoverable
 from brain_host import as_brain_host
 from test_background_recovery import planner, refuse
 from test_elements import client, payload
@@ -22,12 +23,14 @@ NO_PRESS = "bad_command: element has no press action"
 READ_ONLY = "bad_command: the field is read-only"
 UNREADABLE = "bad_command: could not read the current field value"
 NO_POINT = "bad_command: no point for the click"
+SHORTCUT = "bad_command: shortcuts with modifiers need drive mode on Windows"
 
 STEPS = [
     pytest.param(["press #1"], NO_PRESS, "press action", id="press a slider"),
     pytest.param(['type #1 "8"'], READ_ONLY, "cannot be written", id="type into a read-only field"),
     pytest.param(['type #1 "8"'], UNREADABLE, "cannot be written", id="a field that cannot be read"),
     pytest.param(["move 20 20", "hold mouse left"], NO_POINT, "cannot be held", id="hold the mouse button"),
+    pytest.param(["press ctrl+s"], SHORTCUT, "keys held together", id="a shortcut with a modifier"),
 ]
 
 
@@ -86,10 +89,28 @@ def test_control_everything_else_still_ends_the_task(monkeypatch, error):
 
 
 def test_control_drive_mode_is_unchanged():
-    for error in (NO_PRESS, READ_ONLY, UNREADABLE, NO_POINT):
+    for error in (NO_PRESS, READ_ONLY, UNREADABLE, NO_POINT, SHORTCUT):
         assert recoverable(error, "drive") is None  # the real pointer and keyboard
 
 
 def test_control_nothing_refused(monkeypatch):
     end, read = task(monkeypatch, [["press #1"], ['done "the volume is eight"']], NO_PRESS, times=0)
     assert end == "done" and len(read) == 2 and "did not run" not in read[1]
+
+
+def test_windows_background_is_explained_before_the_first_step(monkeypatch):
+    # The Windows shortcut advice in the system prompt is for Drive. In Background the planner is told, on every
+    # turn, what this client refuses, so the first plan need not be a refused one.
+    end, read = task(monkeypatch, [["press #1"], ['done "the volume is eight"']], NO_PRESS, times=0)
+    assert end == "done" and all(WINDOWS_BACKGROUND_HINT in context for context in read)
+    assert not any(BACKGROUND_HINT in context for context in read)  # the Mac wording (Spotlight) stays on the Mac
+
+
+def test_a_drive_grant_takes_the_windows_note_away():
+    from types import SimpleNamespace
+
+    b = SessionBrain.__new__(SessionBrain)
+    b.hints, b.private_hints = [WINDOWS_BACKGROUND_HINT, "kept"], [WINDOWS_BACKGROUND_HINT]
+    b.cfg, b.executor = SimpleNamespace(background=True), SimpleNamespace(drive_task=None)
+    b._hold_drive(("3", "d_0001"))
+    assert b.hints == ["kept"] and b.private_hints == []

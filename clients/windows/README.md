@@ -7,8 +7,17 @@ WebSocket like the macOS app does.
 ```
 freefall-windows [--brain ws://127.0.0.1:8765/v1/session] [--text "..."]
                  [--mode dry-run|background|guide] [--private APP] [--seconds N]
+                 [--confirm ask|deny]
 freefall-windows --fake ...      # fake backends, any OS: nothing captured or touched
 ```
+
+A confirmation the brain asks for is refused, which stops the task. With
+`--confirm ask`, in a terminal, it is shown there instead and waits for the
+answer: the two digits the question shows allow that one line (new digits each
+time, so nothing typed earlier can), anything else refuses it, and so do no
+answer before the brain stops waiting, Esc twice and input that is not a
+terminal. A text typed into a password field is shown as its length. The time spent reading it does not count against `--seconds`.
+Nothing approves without asking; `--yes` is about the recipients only.
 
 Dry-run is the default. Full screen is the default capture scope; `--private
 APP` (the executable name, e.g. `notepad`) binds the session to the topmost

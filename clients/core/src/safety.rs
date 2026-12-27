@@ -132,6 +132,9 @@ pub enum ConfirmPolicy {
     #[default]
     Deny,
     Approve,
+    /// Ask the user where the session can (`confirm::ConfirmUi`, the
+    /// terminal for `--confirm ask`); with no one to ask it is `Deny`.
+    Ask,
 }
 
 /// May a command with `cmd_mode` run in a session in `session_mode`?

@@ -147,6 +147,19 @@ BACKGROUND_HINT = (
     "the front), and keys go to it all the same: never open it again to bring it forward."
 )
 
+# The same mode on a Windows client, which posts messages to the app's own
+# windows. Said every turn: the Windows shortcut advice in the system prompt
+# (ctrl+s, alt for the menu bar) is for Drive, and here the client refuses
+# each of those lines (clients/windows/src/background.rs).
+WINDOWS_BACKGROUND_HINT = (
+    "Mode: background. You act inside one app's windows while the user keeps their own pointer and keyboard "
+    "focus. In this mode keys held together are not sent, whatever the shortcut advice above says: no ctrl, alt, "
+    "shift or win shortcuts (ctrl+s, ctrl+a, alt for the menu bar), and no hold lines. Single keys (return, tab, "
+    "escape, arrows, delete) and type work; write capitals and symbols with type. Prefer the listed elements "
+    "(press #N, type #N). focus #N is refused: click a text field by its position, then type. The mouse button "
+    "cannot be held, so nothing can be dragged. If a step needs a shortcut or a drag, say so with say."
+)
+
 GRID_NOTE = "coordinates are on a 0-1000 grid over the attached screenshot: 0 0 is top-left, 1000 1000 bottom-right"
 
 POINT_PROMPT = """

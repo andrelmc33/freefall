@@ -17,7 +17,7 @@ from ..act.events import sync_held
 from ..act.executor import Executor, ExecResult
 from ..brain import loop as loop_mod
 from ..brain.loop import NO_ACKNOWLEDGEMENT, QUESTION_TASK, STOPPED_BEFORE_SEND, TASK_COMMIT_ASK, Brain, global_shortcut
-from ..brain.prompt import BACKGROUND_HINT
+from ..brain.prompt import BACKGROUND_HINT, WINDOWS_BACKGROUND_HINT
 from ..clock import ActionTiming
 from ..commands import (
     COORD_VERBS,
@@ -563,6 +563,10 @@ RECOVERY_HINTS = {
     "or say so with say.",
     "background_drag": "the mouse button cannot be held down in Background mode on Windows, so nothing was drawn, "
     "selected or moved. Use the listed elements, menus or single keys instead, or say so with say.",
+    "background_shortcut": "keys held together (ctrl, alt, shift or win with another key) are not sent in "
+    "Background mode on Windows, so nothing was pressed. Use a listed element, click the button or menu item, or "
+    "press single keys (return, tab, escape, arrows, delete); write capitals and symbols with type. If the step "
+    "really needs the shortcut, say so with say and ask the user to run the task in Drive mode.",
 }
 # The Windows client says these as bad_command, before it sends anything.
 WINDOWS_REFUSALS = {
@@ -570,6 +574,10 @@ WINDOWS_REFUSALS = {
     "bad_command: the field is read-only": "element_read_only",
     "bad_command: could not read the current field value": "element_read_only",
     "bad_command: no point for the click": "background_drag",
+    # Refused while the client still builds its message list
+    # (clients/windows/src/background.rs, first thing WinInput::background
+    # does), so no key of the shortcut was sent.
+    "bad_command: shortcuts with modifiers need drive mode on Windows": "background_shortcut",
 }
 MAX_RECOVERIES = 2  # refusals in a row before the task stops
 FOCUS_REPORT_LAG_S = 1.2  # a client.state this long after a focus move reflects it
@@ -933,8 +941,9 @@ class SessionBrain(Brain):
         self.executor.drive_task = grant
         self.cfg.background = False  # system shortcuts are Drive lines now; the gate still checks each
         for hints in (self.hints, self.private_hints):
-            while BACKGROUND_HINT in hints:
-                hints.remove(BACKGROUND_HINT)
+            for hint in (BACKGROUND_HINT, WINDOWS_BACKGROUND_HINT):
+                while hint in hints:
+                    hints.remove(hint)
 
     def carry_drive(self, replayed) -> None:
         """A routine handing off to the planner (Session.plan, only there):

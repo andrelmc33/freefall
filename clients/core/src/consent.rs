@@ -195,7 +195,10 @@ fn ask_terminal(question: &str, idle: &mut dyn FnMut()) -> Option<String> {
     if !std::io::stdin().is_terminal() {
         return None;
     }
-    eprint!("{question}");
+    // A whole line: a wrapper that reads this program's output line by line
+    // (the Windows launcher) would otherwise hold the question back while
+    // the answer is already being waited for.
+    eprintln!("{question}");
     let _ = std::io::stderr().flush();
     let (tx, rx) = channel();
     std::thread::Builder::new()

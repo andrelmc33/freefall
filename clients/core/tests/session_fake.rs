@@ -1579,3 +1579,294 @@ fn pointer_lines_on_an_expired_frame_fail_closed() {
     );
     assert_eq!(r[0]["ok"], json!(true), "{r:?}");
 }
+
+/// A confirmation UI a test answers by hand: what was asked, the lines
+/// "entered" (None: end of input) and the notes shown.
+#[derive(Default)]
+struct Asked {
+    questions: Vec<(String, u64)>,
+    /// The digits of the last question.
+    code: String,
+    answers: std::collections::VecDeque<Option<String>>,
+    notes: Vec<String>,
+    nobody: bool,
+}
+
+struct ScriptedConfirm(std::rc::Rc<std::cell::RefCell<Asked>>);
+
+impl freefall_client_core::confirm::ConfirmUi for ScriptedConfirm {
+    fn ask(&mut self, summary: &str, code: &str, seconds: u64) -> bool {
+        let mut a = self.0.borrow_mut();
+        a.questions.push((summary.to_string(), seconds));
+        a.code = code.to_string();
+        !a.nobody
+    }
+    fn answer(&mut self) -> Option<Option<String>> {
+        self.0.borrow_mut().answers.pop_front()
+    }
+    fn note(&mut self, line: &str) {
+        self.0.borrow_mut().notes.push(line.to_string());
+    }
+}
+
+type AskingSession = (
+    Client<MemTransport>,
+    Brain,
+    FakeHandles,
+    std::rc::Rc<std::cell::RefCell<Asked>>,
+);
+
+/// A Background session with `--confirm ask` and a terminal to ask in.
+fn asking() -> AskingSession {
+    let (mut c, brain, h) = session_with(Mode::Background, true, |cfg| cfg.confirm = ConfirmPolicy::Ask);
+    let asked = std::rc::Rc::new(std::cell::RefCell::new(Asked::default()));
+    c.set_confirm_ui(Box::new(ScriptedConfirm(asked.clone())));
+    (c, brain, h, asked)
+}
+
+/// Enter the open question's digits, as the user would.
+fn allow(asked: &std::rc::Rc<std::cell::RefCell<Asked>>) {
+    let line = format!("{}\r\n", asked.borrow().code);
+    asked.borrow_mut().answers.push_back(Some(line));
+}
+
+fn ask(brain: &mut Brain, c: &mut Client<MemTransport>, id: &str, countdown_s: f64) {
+    brain.say(
+        "confirm.request",
+        json!({"confirm_id": id, "cmd_id": "c1", "summary": "type \"dear Ada\" (the focused element is unknown)", "countdown_s": countdown_s}),
+    );
+    c.pump(T).unwrap();
+}
+
+#[test]
+fn an_asked_confirmation_waits_for_the_user_and_only_its_digits_allow_it() {
+    let (mut c, mut brain, _h, asked) = asking();
+    ask(&mut brain, &mut c, "k1", 60.0);
+    assert!(brain.idle(), "no answer yet: nothing is replied");
+    c.pump(Duration::from_millis(10)).unwrap();
+    assert!(brain.idle());
+    // One second less than the brain waits, so a yes never arrives late.
+    assert_eq!(asked.borrow().questions.len(), 1);
+    assert_eq!(asked.borrow().questions[0].1, 59);
+    assert!(c.confirm_waited() > Duration::ZERO);
+    allow(&asked);
+    c.pump(Duration::from_millis(10)).unwrap();
+    assert_eq!(
+        brain.expect("confirm.reply"),
+        json!({"confirm_id": "k1", "approved": true})
+    );
+    assert_eq!(asked.borrow().notes, ["allowed"]);
+    // The log keeps the typed text out, as before.
+    assert!(
+        c.log
+            .iter()
+            .any(|l| l.starts_with("confirm true: type [typed 8 chars]")),
+        "{:?}",
+        c.log
+    );
+    // Answered once: nothing more goes out for it.
+    allow(&asked);
+    c.pump(Duration::from_millis(10)).unwrap();
+    assert!(brain.idle());
+}
+
+#[test]
+fn anything_but_its_digits_refuses_an_asked_confirmation() {
+    for line in [
+        Some("n\n"),
+        Some("\n"),
+        Some("y\n"),
+        Some("yes\n"),
+        Some("ok\n"),
+        Some("CODE0\n"),
+        Some("9\n"),
+        None,
+    ] {
+        let (mut c, mut brain, _h, asked) = asking();
+        ask(&mut brain, &mut c, "k1", 60.0);
+        // A y, an Enter, the digits with one more: none of them is the question's own digits.
+        let code = asked.borrow().code.clone();
+        asked
+            .borrow_mut()
+            .answers
+            .push_back(line.map(|l| l.replace("CODE", &code)));
+        c.pump(Duration::from_millis(10)).unwrap();
+        assert_eq!(
+            brain.expect("confirm.reply"),
+            json!({"confirm_id": "k1", "approved": false}),
+            "{line:?}"
+        );
+        assert!(c.log.iter().any(|l| l.starts_with("confirm false: ")), "{line:?}");
+    }
+}
+
+#[test]
+fn an_asked_confirmation_left_unanswered_is_refused_before_the_brain_stops_waiting() {
+    let (mut c, mut brain, _h, asked) = asking();
+    ask(&mut brain, &mut c, "k1", 1.2);
+    assert!(brain.idle());
+    let start = std::time::Instant::now();
+    // A poll far longer than the wait still comes back for the deadline.
+    c.pump(Duration::from_secs(5)).unwrap();
+    while asked.borrow().notes.is_empty() && start.elapsed() < Duration::from_secs(2) {
+        c.pump(Duration::from_millis(20)).unwrap();
+    }
+    assert!(start.elapsed() < Duration::from_millis(600), "refused on time");
+    assert_eq!(
+        brain.expect("confirm.reply"),
+        json!({"confirm_id": "k1", "approved": false})
+    );
+    assert_eq!(asked.borrow().notes, ["no answer in time: refused"]);
+    // The digits entered after that allow nothing.
+    allow(&asked);
+    c.pump(Duration::from_millis(10)).unwrap();
+    assert!(brain.idle());
+}
+
+#[test]
+fn with_no_time_or_no_one_to_ask_the_answer_is_no_at_once() {
+    for countdown_s in [0.0, 1.0, -5.0] {
+        let (mut c, mut brain, _h, asked) = asking();
+        ask(&mut brain, &mut c, "k1", countdown_s);
+        assert_eq!(
+            brain.expect("confirm.reply"),
+            json!({"confirm_id": "k1", "approved": false}),
+            "{countdown_s}"
+        );
+        assert!(asked.borrow().questions.is_empty(), "{countdown_s}: nothing was shown");
+    }
+    // A terminal whose input ended: asked, no one there.
+    let (mut c, mut brain, _h, asked) = asking();
+    asked.borrow_mut().nobody = true;
+    ask(&mut brain, &mut c, "k1", 60.0);
+    assert_eq!(
+        brain.expect("confirm.reply"),
+        json!({"confirm_id": "k1", "approved": false})
+    );
+    // `--confirm ask` without a terminal: the same no as the default.
+    let (mut c, mut brain, _h) = session_with(Mode::Background, true, |cfg| cfg.confirm = ConfirmPolicy::Ask);
+    ask(&mut brain, &mut c, "k2", 60.0);
+    assert_eq!(
+        brain.expect("confirm.reply"),
+        json!({"confirm_id": "k2", "approved": false})
+    );
+    assert_eq!(c.confirm_waited().as_secs(), 0);
+}
+
+#[test]
+fn esc_twice_refuses_the_open_confirmation_and_a_later_answer_allows_nothing() {
+    let (mut c, mut brain, _h, asked) = asking();
+    ask(&mut brain, &mut c, "k1", 60.0);
+    let escape = |t: f64| UserEvent {
+        kind: UserEventKind::KeyDown { escape: true },
+        tag: 0,
+        t,
+    };
+    assert_eq!(c.on_user_event(escape(1.0)).unwrap(), Decision::Ignore);
+    assert!(brain.idle(), "one Esc is not a stop");
+    assert_eq!(c.on_user_event(escape(1.4)).unwrap(), Decision::KillAll);
+    assert!(c.stopped());
+    assert_eq!(
+        brain.expect("confirm.reply"),
+        json!({"confirm_id": "k1", "approved": false})
+    );
+    brain.expect("computer.input.nack");
+    allow(&asked);
+    c.pump(Duration::from_millis(10)).unwrap();
+    assert!(brain.idle());
+    // Stopped: the next question is not even shown.
+    ask(&mut brain, &mut c, "k2", 60.0);
+    assert_eq!(
+        brain.expect("confirm.reply"),
+        json!({"confirm_id": "k2", "approved": false})
+    );
+    assert_eq!(asked.borrow().questions.len(), 1);
+}
+
+#[test]
+fn nothing_runs_while_a_confirmation_is_open_and_a_newer_one_refuses_it() {
+    let (mut c, mut brain, h, asked) = asking();
+    c.capture_once().unwrap();
+    while !brain.idle() {}
+    ask(&mut brain, &mut c, "k1", 60.0);
+    brain.say(
+        "computer.commands",
+        json!({"cmds": [{"cmd_id": "c1", "line": "press return", "frame_seq": 1}]}),
+    );
+    c.pump(T).unwrap();
+    c.pump(Duration::from_millis(10)).unwrap();
+    assert!(
+        brain.idle() && h.posted.borrow().is_empty(),
+        "held while the user reads"
+    );
+    // A second question: the first is a no, the second is the one open,
+    // and the digits of the first do not allow it.
+    let first = asked.borrow().code.clone();
+    ask(&mut brain, &mut c, "k2", 60.0);
+    assert_ne!(asked.borrow().code, first);
+    assert_eq!(
+        brain.expect("confirm.reply"),
+        json!({"confirm_id": "k1", "approved": false})
+    );
+    assert!(h.posted.borrow().is_empty());
+    allow(&asked);
+    c.pump(Duration::from_millis(10)).unwrap();
+    assert_eq!(
+        brain.expect("confirm.reply"),
+        json!({"confirm_id": "k2", "approved": true})
+    );
+    // Answered: the held line runs now.
+    c.pump(Duration::from_millis(10)).unwrap();
+    assert_eq!(
+        brain.expect("computer.command.results")["results"][0]["cmd_id"],
+        json!("c1")
+    );
+}
+
+#[test]
+fn a_task_that_ends_closes_its_open_confirmation_as_a_no() {
+    let (mut c, mut brain, _h, asked) = asking();
+    ask(&mut brain, &mut c, "k1", 60.0);
+    brain.say("computer.label.updated", json!({"label": "Paused"}));
+    c.pump(T).unwrap();
+    assert_eq!(
+        brain.expect("confirm.reply"),
+        json!({"confirm_id": "k1", "approved": false})
+    );
+    assert_eq!(asked.borrow().notes, ["the task ended: refused"]);
+}
+
+#[test]
+fn a_wait_that_ends_under_an_open_confirmation_does_not_make_the_session_spin() {
+    let (mut c, mut brain, _h, asked) = asking();
+    c.capture_once().unwrap();
+    while !brain.idle() {}
+    brain.say(
+        "computer.commands",
+        json!({"cmds": [{"cmd_id": "c1", "line": "wait 30"}, {"cmd_id": "c2", "line": "press return", "frame_seq": 1}]}),
+    );
+    c.pump(T).unwrap();
+    ask(&mut brain, &mut c, "k1", 60.0);
+    std::thread::sleep(Duration::from_millis(60)); // the wait is over, the question is not
+    let start = Instant::now();
+    let mut reads = 0;
+    while start.elapsed() < Duration::from_millis(300) {
+        c.pump(Duration::from_secs(1)).unwrap();
+        reads += 1;
+    }
+    assert!(
+        reads <= 12,
+        "{reads} reads in 300 ms: each waits for the answer's next check"
+    );
+    allow(&asked);
+    c.pump(Duration::from_millis(10)).unwrap();
+    assert_eq!(brain.expect("confirm.reply")["approved"], json!(true));
+    c.pump(Duration::from_millis(10)).unwrap();
+    assert_eq!(
+        brain.expect("computer.command.results")["results"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+}

@@ -79,7 +79,8 @@ The brain stays Python and ships inside each installer.
 - Accessibility reads only the bound target. Secure text fields and
   everything under them are never read or listed. Another app's name never
   goes to the brain.
-- Esc twice stops everything. A client without UI denies every confirmation.
+- Esc twice stops everything. A client without UI denies every confirmation;
+  with `--confirm ask` it asks in the terminal, and only the digits the question shows allow one.
 - Guide mode never acts: the client refuses every input-posting line itself.
 - `session.create` names the client's `platform` (macos, windows, linux), so
   the brain plans ctrl shortcuts on Windows and Linux.

@@ -23,8 +23,12 @@ What it does on each task:
   window that was in front. `-NoFocus` turns that off.
 - Passes `--seconds 180` (the client's default is 30) and never `--yes`: the
   client's consent question is the user's to answer.
-- Tells the model the limits of Background mode on Windows (no `focus`, no
-  shortcut with a modifier), which otherwise stop the task.
+- Passes `--confirm ask` when acting: a confirmation the brain asks for is
+  shown in the launcher's window, which comes to the front with a beep, and
+  only the two digits the question shows allow it. Anything else, or no
+  answer in time, refuses and the task stops, as before. The recipients
+  question (first run, or when they change) beeps without taking the focus:
+  Enter alone accepts that one.
 
 Interactive commands: `:app`, `:plano` (act / only plan), `:sair`. One-shot
 use: `Freefall-Launcher.cmd -App notepad -Task "..."` exits with the client's

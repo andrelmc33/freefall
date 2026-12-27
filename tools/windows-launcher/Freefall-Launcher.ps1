@@ -50,6 +50,10 @@ Add-Type -Namespace Freefall -Name Win -MemberDefinition @"
 [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr FindWindowExW(IntPtr parent, IntPtr after, string cls, string title);
 [DllImport("user32.dll")] public static extern void keybd_event(byte vk, byte scan, uint flags, UIntPtr extra);
 "@
+# The window in front when the launcher started: its own, where the client's
+# questions are answered.
+$Self = [Freefall.Win]::GetForegroundWindow()
+
 
 # The titled, visible top-level windows from the top of the Z-order down, each
 # with the app that owns it. The client binds --private NAME to the topmost
@@ -191,9 +195,7 @@ function Invoke-Task([string]$exe, [string]$app, [string]$text, [bool]$plan) {
     # A double quote inside an argument is not passed reliably to a native
     # program by Windows PowerShell 5.1, so the task carries single quotes.
     $text = $text -replace '"', "'"
-    # The Windows client refuses these in Background mode and the brain then stops
-    # the task, so the model is told up front (it otherwise tries ctrl+end or focus).
-    if (-not $plan) { $text += ' (Limits here: never use the focus command, and never press a shortcut that holds Ctrl, Alt, Shift or Win; click by coordinates, type text, and press single keys only.)' }
+
     # Legacy argument passing (5.1) quotes an argument with a space without
     # doubling a trailing backslash, which would escape the closing quote.
     if ($PSNativeCommandArgumentPassing -notin 'Windows', 'Standard' -and $text -match '\s') {
@@ -203,9 +205,15 @@ function Invoke-Task([string]$exe, [string]$app, [string]$text, [bool]$plan) {
     $mode = if ($plan) { 'dry-run' } else { 'background' }
     $cmdArgs = @('--brain', "ws://127.0.0.1:$port/v1/session", '--mode', $mode, '--private', $app,
         '--seconds', "$Seconds", '--text', $text)
+    # A confirmation is asked in this window and only the two digits it shows
+    # allow it; nothing here answers for the user.
+    if (-not $plan) { $cmdArgs += @('--confirm', 'ask') }
 
     $front = $false
     $prev = [IntPtr]::Zero
+    # This window, for the client's questions: the one in front when the
+    # launcher started ($Self, taken at the top of the script).
+    $self = $script:Self
     if (-not $plan -and -not $NoFocus) {
         # The client asks for consent in this window the first time (no
         # --yes here: that answer is the user's). The app stays behind for
@@ -222,7 +230,41 @@ function Invoke-Task([string]$exe, [string]$app, [string]$text, [bool]$plan) {
     Write-Host ''
     # Out-Host: the client's lines go to the screen, not into this function's result.
     $stopped = $false
-    & $exe @cmdArgs | ForEach-Object { if ("$_" -like 'stopped: Esc*') { $stopped = $true }; $_ } | Out-Host
+    # The client's stderr is read too: its confirmation question comes there,
+    # and this window (behind the app by now) comes forward for it, then the
+    # app again once it is answered. A native stderr line arrives as an error
+    # record (hence Continue); its text is the exception's message, since an
+    # empty one prints as a type name in Windows PowerShell 5.1.
+    $ErrorActionPreference = 'Continue'
+    $asking = $false
+    & $exe @cmdArgs 2>&1 | ForEach-Object {
+        # Only stderr carries a question: the model's own words (say: lines,
+        # on stdout) can never pass for one.
+        $fromErr = $_ -is [System.Management.Automation.ErrorRecord]
+        $line = if ($fromErr) { "$($_.Exception.Message)" } else { "$_" }
+        if ($line -like 'stopped: Esc*') { $stopped = $true }
+        if ($fromErr -and $line -like 'Freefall asks before it goes on:*') {
+            $asking = $true
+            Write-Host $line -ForegroundColor Yellow
+        } elseif ($fromErr -and $asking -and $line -like 'Type * and Enter to allow it*') {
+            # All of the question first, then the window: nothing typed can
+            # reach this window before the question is on screen.
+            Write-Host $line -ForegroundColor Yellow
+            if ($self -ne [IntPtr]::Zero) { [void](Set-Front $self) }
+            try { [Console]::Beep(880, 150) } catch { }
+        } elseif ($fromErr -and $line -like '*Press Enter to accept*') {
+            # The recipients question: Enter alone accepts it, so this window
+            # is not pulled under the user's hands; they come to it.
+            Write-Host $line -ForegroundColor Yellow
+            try { [Console]::Beep(880, 150) } catch { }
+        } else {
+            if ($fromErr -and $asking -and $line -match '^(allowed|refused|.*: refused)$') {
+                $asking = $false
+                if ($front) { [void](Set-Front (Get-AppWindow $app)) }
+            }
+            $line
+        }
+    } | Out-Host
     $code = $LASTEXITCODE
     if ($front -and $prev -ne [IntPtr]::Zero) { [void](Set-Front $prev) }
     return [pscustomobject]@{ Code = $code; Stopped = $stopped }
@@ -259,7 +301,7 @@ try { $Host.UI.RawUI.WindowTitle = 'Freefall' } catch { }
 Write-Host 'Freefall para Windows (lançador)' -ForegroundColor Cyan
 Write-Host 'Ele age SOMENTE dentro do aplicativo escolhido, sem mover o ponteiro.'
 Write-Host 'Apenas as janelas desse aplicativo são enviadas ao modelo. Esc duas vezes interrompe tudo.'
-Write-Host 'O aplicativo é trazido para a frente a cada tarefa. Ações que pedem confirmação (enviar, apagar, pagar) são recusadas.'
+Write-Host 'O aplicativo é trazido para a frente a cada tarefa. Ações que pedem confirmação (enviar, apagar, pagar) são perguntadas nesta janela: só os dois dígitos mostrados na pergunta autorizam; qualquer outra resposta, ou nenhuma, recusa e encerra a tarefa.'
 
 $plan = [bool]$DryRun
 if (-not $App) { $App = Read-App }

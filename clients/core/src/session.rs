@@ -3,7 +3,8 @@
 //!
 //! Defaults are the safe ones: dry-run mode (plan, post nothing), full-screen
 //! capture unless the user picks Private mode, confirmations denied by a
-//! client without UI, Esc twice stops everything.
+//! client without UI (asked in the terminal with `--confirm ask`), Esc twice
+//! stops everything.
 
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
@@ -12,6 +13,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::backend::{AxAction, Backends};
+use crate::confirm::{self, ConfirmUi};
 use crate::lines::{self, Line};
 use crate::media::{self, MediaKind};
 use crate::owner;
@@ -227,6 +229,43 @@ pub struct Client<T: Transport> {
     /// What [`Client::keep_alive`] read and did not act on, oldest first;
     /// `pump` hands it over before reading the socket again.
     unread: VecDeque<Result<Incoming, String>>,
+    /// Where `ConfirmPolicy::Ask` shows a confirmation. None: no one can
+    /// answer, so each one is refused at once.
+    confirm_ui: Option<Box<dyn ConfirmUi>>,
+    /// The confirmation shown and not answered yet. No command runs while
+    /// one is open.
+    pending_confirm: Option<PendingConfirm>,
+    /// Time spent on confirmations already answered.
+    confirm_waited: Duration,
+    /// The digits of the last question shown: the next one gets others.
+    last_code: String,
+}
+
+/// A confirmation the user is reading.
+struct PendingConfirm {
+    confirm_id: String,
+    summary: String,
+    /// What the user enters to allow it (`confirm::new_code`); empty when
+    /// no one was asked.
+    code: String,
+    since: Instant,
+    /// When it counts as a no. Before the brain's own wait ends, so the user
+    /// is never told "allowed" for an answer the brain no longer takes.
+    deadline: Instant,
+}
+
+/// How much sooner than the brain's `countdown_s` an open confirmation is
+/// refused, and the longest one stays open whatever the brain says.
+const CONFIRM_MARGIN_S: f64 = 1.0;
+const CONFIRM_LONGEST_S: f64 = 120.0;
+/// How often an open confirmation is checked for its answer.
+const CONFIRM_POLL: Duration = Duration::from_millis(50);
+
+/// How long a confirmation with this `countdown_s` stays open; None when
+/// there is no time to ask in (it is refused at once).
+fn confirm_wait(countdown_s: f64) -> Option<Duration> {
+    let s = countdown_s - CONFIRM_MARGIN_S;
+    (s.is_finite() && s > 0.0).then(|| Duration::from_secs_f64(s.min(CONFIRM_LONGEST_S)))
 }
 
 /// Messages `keep_alive` holds at most; past that it stops reading (TCP holds
@@ -268,6 +307,10 @@ impl<T: Transport> Client<T> {
             focus_settled: true,
             reported_focus: None,
             unread: VecDeque::new(),
+            confirm_ui: None,
+            pending_confirm: None,
+            confirm_waited: Duration::ZERO,
+            last_code: String::new(),
         }
     }
 
@@ -527,7 +570,14 @@ impl<T: Transport> Client<T> {
     /// that is over. Returns early when a `wait` ends before `timeout`.
     pub fn pump(&mut self, timeout: Duration) -> Result<Option<BrainEvent>, String> {
         let left = |t: Instant| t.saturating_duration_since(Instant::now());
-        let timeout = self.wake.map_or(timeout, |t| timeout.min(left(t)));
+        self.poll_confirm()?;
+        let timeout = match &self.pending_confirm {
+            // An open confirmation is checked again soon, and on time at its
+            // end. A `wait` that is over stays over until then (the queue is
+            // held), so it must not turn this into a read that never waits.
+            Some(p) => timeout.min(CONFIRM_POLL).min(left(p.deadline)),
+            None => self.wake.map_or(timeout, |t| timeout.min(left(t))),
+        };
         let incoming = match self.unread.pop_front() {
             Some(unread) => Some(unread?),
             None => self.t.recv(timeout)?,
@@ -554,6 +604,8 @@ impl<T: Transport> Client<T> {
                     self.queue.clear();
                     self.wake = None;
                     self.release_input();
+                    // A question about a task that is over is a no.
+                    self.answer_confirm(false, "the task ended: refused")?;
                 }
                 self.labels.push(l.label.clone());
             }
@@ -566,17 +618,34 @@ impl<T: Transport> Client<T> {
                 self.run_queue()?;
             }
             BrainEvent::ConfirmRequest(r) => {
-                let approved = self.cfg.confirm == ConfirmPolicy::Approve && !self.stopped;
-                // The summary is the line asked about: a typed value prints as its length.
-                self.log
-                    .push(without_typed_text(&format!("confirm {:?}: {}", approved, r.summary)));
-                self.send(
-                    ev::CONFIRM_REPLY,
-                    &ConfirmReply {
-                        confirm_id: r.confirm_id.clone(),
-                        approved,
-                    },
-                )?;
+                // One question at a time: a newer one refuses the one open.
+                self.answer_confirm(false, "another question came: refused")?;
+                let wait =
+                    confirm_wait(r.countdown_s).filter(|_| self.cfg.confirm == ConfirmPolicy::Ask && !self.stopped);
+                // New digits for every question: nothing typed before it,
+                // for the last one or for anything else, can allow it.
+                let code = confirm::new_code(&self.last_code);
+                let shown = match (wait, self.confirm_ui.as_mut()) {
+                    (Some(wait), Some(ui)) => ui.ask(&r.summary, &code, wait.as_secs().max(1)).then_some(wait),
+                    _ => None,
+                };
+                if shown.is_some() {
+                    self.last_code = code.clone();
+                }
+                let now = Instant::now();
+                self.pending_confirm = Some(PendingConfirm {
+                    confirm_id: r.confirm_id.clone(),
+                    summary: r.summary.clone(),
+                    code: if shown.is_some() { code } else { String::new() },
+                    since: now,
+                    deadline: now + shown.unwrap_or_default(),
+                });
+                if shown.is_none() {
+                    // No one was asked: the policy answers, and only the
+                    // tests' `Approve` says yes.
+                    let approved = self.cfg.confirm == ConfirmPolicy::Approve && !self.stopped;
+                    self.answer_confirm(approved, "")?;
+                }
             }
             BrainEvent::AxQuery(q) => {
                 // Only the bound target's elements; without one, nothing (no other app is read).
@@ -606,9 +675,74 @@ impl<T: Transport> Client<T> {
         Ok(())
     }
 
+    /// Answer the open confirmation, if any, and say so where it was asked
+    /// (`said` empty: no one was asked). The log line is the same either way.
+    fn answer_confirm(&mut self, approved: bool, said: &str) -> Result<(), String> {
+        let Some(p) = self.pending_confirm.take() else {
+            return Ok(());
+        };
+        self.confirm_waited += p.since.elapsed();
+        // The summary is the line asked about: a typed value prints as its length.
+        self.log
+            .push(without_typed_text(&format!("confirm {:?}: {}", approved, p.summary)));
+        if !said.is_empty()
+            && let Some(ui) = self.confirm_ui.as_mut()
+        {
+            ui.note(said);
+        }
+        self.send(
+            ev::CONFIRM_REPLY,
+            &ConfirmReply {
+                confirm_id: p.confirm_id,
+                approved,
+            },
+        )
+    }
+
+    /// The open confirmation's answer, once there is one. Only the question's
+    /// own digits are a yes (`confirm::approves`); any other line, Esc twice,
+    /// the deadline and the end of input are a no.
+    fn poll_confirm(&mut self) -> Result<(), String> {
+        let Some(p) = &self.pending_confirm else {
+            return Ok(());
+        };
+        if self.stopped {
+            return self.answer_confirm(false, "stopped: refused");
+        }
+        if Instant::now() >= p.deadline {
+            return self.answer_confirm(false, "no answer in time: refused");
+        }
+        match self.confirm_ui.as_mut().map(|ui| ui.answer()) {
+            Some(None) => Ok(()),
+            Some(Some(Some(line))) if confirm::approves(&line, &p.code) => self.answer_confirm(true, "allowed"),
+            Some(Some(Some(_))) => self.answer_confirm(false, "refused"),
+            Some(Some(None)) | None => self.answer_confirm(false, "no one to answer: refused"),
+        }
+    }
+
+    /// Where `ConfirmPolicy::Ask` shows its questions.
+    pub fn set_confirm_ui(&mut self, ui: Box<dyn ConfirmUi>) {
+        self.confirm_ui = Some(ui);
+    }
+
+    /// Time the user has spent reading confirmations, the open one included:
+    /// the runner leaves it out of the task's time budget.
+    pub fn confirm_waited(&self) -> Duration {
+        self.confirm_waited
+            + self
+                .pending_confirm
+                .as_ref()
+                .map_or(Duration::ZERO, |p| p.since.elapsed())
+    }
+
     /// Run queued commands up to a `wait` that is not over, and send their
     /// results. It never sleeps: frames, queries and stop go on meanwhile.
     fn run_queue(&mut self) -> Result<(), String> {
+        // Nothing is posted while the user reads a confirmation: no input of
+        // the agent's can land in the terminal the answer is typed in.
+        if self.pending_confirm.is_some() {
+            return self.send_results();
+        }
         while let Some(c) = self.queue.front().cloned() {
             // The user moves first: a takeover or Esc twice since the last
             // command NACKs the rest, which then never run.
@@ -990,6 +1124,9 @@ impl<T: Transport> Client<T> {
                 NackScope::Escape
             }
         };
+        if self.stopped {
+            self.answer_confirm(false, "stopped: refused")?;
+        }
         let released = self.release_input();
         self.wake = None;
         let cmd_ids: Vec<String> = self.queue.drain(..).map(|c| c.cmd_id).collect();

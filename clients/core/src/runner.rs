@@ -3,7 +3,7 @@
 //! ```text
 //! freefall-windows [--fake] [--brain ws://127.0.0.1:8765/v1/session] [--text "..."]
 //!                  [--mode dry-run|background|guide] [--private NAME] [--seconds N]
-//!                  [--yes] [--show-password-managers]
+//!                  [--yes] [--confirm ask|deny] [--show-password-managers]
 //! ```
 //!
 //! Password manager windows are blacked out of every frame unless
@@ -12,17 +12,22 @@
 //! Dry-run is the default. `--fake` uses the fake backends (fixture frame,
 //! scripted accessibility tree, input recorder): nothing on this machine is
 //! captured or touched. Without `--fake` the OS backends are used once they
-//! exist. A headless client denies every confirmation.
+//! exist. A headless client denies every confirmation, unless `--confirm ask`
+//! is given and it runs in a terminal: then each one is asked there, and only
+//! the two digits it shows allow it (`confirm`). No value approves without asking, and
+//! `--yes` is about the recipients only.
 
 use std::time::{Duration, Instant};
 
 use crate::backend::Backends;
+use crate::confirm;
 use crate::consent;
 use crate::disclosure;
 use crate::fakes;
 use crate::owner;
 use crate::privacy::{CaptureScope, TargetBinding, WindowInfo, private_display};
 use crate::protocol::{BrainEvent, DEFAULT_BRAIN_URL, DisplayInfo, Mode};
+use crate::safety::ConfirmPolicy;
 use crate::session::{ANOTHER_FREEFALL, Client, ClientConfig, UserMonitor};
 use crate::transport::{Transport, WsTransport};
 
@@ -40,6 +45,9 @@ pub struct Args {
     /// Send password manager windows as they are (`--show-password-managers`);
     /// by default every frame blacks them out.
     pub show_password_managers: bool,
+    /// What a confirmation gets: `Deny` (the default) or `Ask` in the
+    /// terminal (`--confirm ask`). Never `Approve`.
+    pub confirm: ConfirmPolicy,
 }
 
 pub fn parse_args(args: &[String]) -> Result<Args, String> {
@@ -52,6 +60,7 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
         seconds: 30,
         yes: false,
         show_password_managers: false,
+        confirm: ConfirmPolicy::Deny,
     };
     let mut it = args.iter();
     while let Some(flag) = it.next() {
@@ -70,6 +79,13 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
             "--seconds" => a.seconds = value()?.parse().map_err(|_| "seconds must be a number")?,
             "--fake" => a.fake = true,
             "--yes" => a.yes = true,
+            "--confirm" => {
+                a.confirm = match value()?.as_str() {
+                    "ask" => ConfirmPolicy::Ask,
+                    "deny" => ConfirmPolicy::Deny,
+                    _ => return Err("confirm is ask or deny".into()),
+                }
+            }
             "--show-password-managers" => a.show_password_managers = true,
             "--help" | "-h" => return Err(USAGE.into()),
             other => return Err(format!("unknown argument {other}\n{USAGE}")),
@@ -120,11 +136,14 @@ fn startup_private_display(
     private_display(binding, displays, windows).or_else(|| (platform == Some("linux")).then_some(1))
 }
 
+const NO_ONE_TO_ASK: &str = "confirmations: this run has no terminal to ask in, so each one is refused";
+
 const REPEATED_TEXT: &str = "--text was given more than once: this client takes one --text per run \
      (for several tasks, put them in one --text as a numbered list, one task per line)";
 
-pub const USAGE: &str = "usage: [--fake] [--brain URL] [--text TEXT] [--mode dry-run|background|guide] [--private NAME] [--seconds N] [--yes] [--show-password-managers]
+pub const USAGE: &str = "usage: [--fake] [--brain URL] [--text TEXT] [--mode dry-run|background|guide] [--private NAME] [--seconds N] [--yes] [--confirm ask|deny] [--show-password-managers]
 Without --text, check the brain connection and exit. The default mode is dry-run.
+--confirm ask shows each confirmation in the terminal (the two digits it shows allow it); the default refuses them.
 --fake uses a simulated desktop. It does not select an offline model.";
 
 /// Handle help and argument errors before opening any desktop backend.
@@ -270,6 +289,7 @@ pub fn run_with_output(
     let verified = cfg.owner_token.is_some();
     cfg.mode = a.mode;
     cfg.hide_password_managers = !a.show_password_managers;
+    cfg.confirm = a.confirm;
     if let Some(name) = &a.private {
         // Select once. Capture still checks the bound instance on every frame.
         let display = if picks_private_display(cfg.platform.as_deref()) {
@@ -338,6 +358,13 @@ pub fn run_with_output(
         // brain's keepalive closed a session left unread for about 40 s
         // (public #2555). Nothing read here is acted on before the yes.
         gate.check(&recipients, &mut output, &mut || c.keep_alive(KEEP_ALIVE_READ))?;
+    }
+    // After the recipients question, so the two never read stdin together.
+    if a.confirm == ConfirmPolicy::Ask && !a.fake {
+        match confirm::terminal() {
+            Some(ui) => c.set_confirm_ui(ui),
+            None => output(NO_ONE_TO_ASK.into()),
+        }
     }
     let sent = c.capture_once()?;
     for line in log_lines("capture", c.log.drain(..)) {
@@ -451,7 +478,9 @@ fn wait_for_task<T: Transport>(
     let mut last_frame = Duration::ZERO;
     loop {
         let now = elapsed();
-        let remaining = budget.saturating_sub(now);
+        // The time the user spends reading a confirmation is theirs, not the
+        // task's: a question open for a minute does not time a 30 s run out.
+        let remaining = budget.saturating_sub(now.saturating_sub(c.confirm_waited()));
         if remaining.is_zero() {
             break;
         }
@@ -486,7 +515,7 @@ fn wait_for_task<T: Transport>(
         }
         // A read can cross both the refresh interval and the task timeout.
         let now = elapsed();
-        if now >= budget {
+        if now.saturating_sub(c.confirm_waited()) >= budget {
             break;
         }
         let actions = c.take_background_actions();
@@ -1098,6 +1127,29 @@ mod tests {
     fn yes_is_a_flag() {
         assert!(parse_args(&s(&["--yes"])).unwrap().yes);
         assert!(!parse_args(&s(&[])).unwrap().yes);
+    }
+
+    #[test]
+    fn confirmations_are_refused_unless_asked_for_and_nothing_approves_them() {
+        use crate::safety::ConfirmPolicy::{Ask, Deny};
+
+        assert_eq!(parse_args(&s(&[])).unwrap().confirm, Deny);
+        assert_eq!(
+            parse_args(&s(&["--yes"])).unwrap().confirm,
+            Deny,
+            "--yes is the recipients only"
+        );
+        assert_eq!(parse_args(&s(&["--confirm", "ask"])).unwrap().confirm, Ask);
+        assert_eq!(
+            parse_args(&s(&["--confirm", "ask", "--confirm", "deny"]))
+                .unwrap()
+                .confirm,
+            Deny
+        );
+        for value in ["yes", "y", "approve", "allow", "always", "true", "on", "Ask", ""] {
+            assert!(parse_args(&s(&["--confirm", value])).is_err(), "{value:?}");
+        }
+        assert!(parse_args(&s(&["--confirm"])).is_err());
     }
 
     #[test]
